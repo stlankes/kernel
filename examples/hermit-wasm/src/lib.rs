@@ -8,6 +8,7 @@ use hermit as _;
 
 #[cfg(target_os = "hermit")]
 mod arch;
+mod bench;
 #[cfg(target_os = "hermit")]
 mod capi;
 pub mod preview1;

@@ -67,6 +67,16 @@ fn add_to_linker(linker: &mut Linker<WasiCtx>) -> Result<()> {
 	random::insecure::add_to_linker::<_, HasSelf<_>>(linker, |ctx| ctx)?;
 	random::insecure_seed::add_to_linker::<_, HasSelf<_>>(linker, |ctx| ctx)?;
 
+	let mut bench = linker.instance("bench")?;
+	bench.func_wrap("start", |_, ()| {
+		crate::bench::start();
+		Ok(())
+	})?;
+	bench.func_wrap("end", |_, ()| {
+		crate::bench::end();
+		Ok(())
+	})?;
+
 	#[cfg(any(feature = "tcp", feature = "udp", feature = "dns"))]
 	{
 		use bindings::sockets;
@@ -118,6 +128,7 @@ const IMPLEMENTED: &[&str] = &[
 	"wasi:random/random",
 	"wasi:random/insecure",
 	"wasi:random/insecure-seed",
+	"bench",
 ];
 
 /// Interfaces which are only supported with the `tcp`, `udp` or `dns` feature

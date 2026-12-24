@@ -6,6 +6,13 @@ use wasmtime::*;
 
 mod bindings;
 
+fn add_bench_to_linker<T: 'static>(linker: &mut Linker<T>) -> Result<()> {
+	linker.func_wrap("bench", "start", crate::bench::start)?;
+	linker.func_wrap("bench", "end", crate::bench::end)?;
+
+	Ok(())
+}
+
 pub fn run(
 	engine: &Engine,
 	module: &Module,
@@ -20,6 +27,9 @@ pub fn run(
 		.any(|i| i.module() == "wasi_snapshot_preview1")
 	{
 		bindings::init(&mut linker, module_and_args)?;
+	}
+	if module.imports().any(|i| i.module() == "bench") {
+		add_bench_to_linker(&mut linker)?;
 	}
 
 	// All wasm objects operate within the context of a "store". Each
