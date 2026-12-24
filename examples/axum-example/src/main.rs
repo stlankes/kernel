@@ -80,11 +80,18 @@ async fn main() -> io::Result<()> {
 		.route("/bytes", get(bytes))
 		.with_state(state);
 
-	let listener = net::TcpListener::bind("0.0.0.0:9975")
-		.await?
-		.tap_io(|stream| {
-			let _ = stream.set_nodelay(true);
-		});
+	#[cfg(not(target_family = "wasm"))]
+	let listener = net::TcpListener::bind("0.0.0.0:9975").await?;
+	// tokio does not support binding sockets on WASI.
+	#[cfg(target_family = "wasm")]
+	let listener = {
+		let listener = std::net::TcpListener::bind("0.0.0.0:9975")?;
+		listener.set_nonblocking(true)?;
+		net::TcpListener::from_std(listener)?
+	};
+	let listener = listener.tap_io(|stream| {
+		let _ = stream.set_nodelay(true);
+	});
 	axum::serve(listener, app).await?;
 
 	Ok(())
