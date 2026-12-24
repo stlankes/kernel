@@ -383,6 +383,36 @@ pub const PROT_WRITE: u32 = 1 << 1;
 /// Indicates that the memory region should be executable.
 pub const PROT_EXEC: u32 = 1 << 2;
 
+/// The trap was raised by an illegal instruction.
+pub const TRAP_ILLEGAL_INSTRUCTION: u32 = 1;
+/// The trap was raised by an invalid memory access.
+pub const TRAP_MEMORY_FAULT: u32 = 2;
+/// The trap was raised by an arithmetic error, e.g. a division by zero.
+pub const TRAP_ARITHMETIC: u32 = 3;
+
+/// Description of a synchronous exception, which is passed to a [`TrapHandler`].
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct TrapInfo {
+	/// Kind of the trap (`TRAP_*`)
+	pub kind: u32,
+	/// `true` if `faulting_addr` is valid
+	pub has_faulting_addr: bool,
+	/// Program counter of the faulting instruction
+	pub pc: usize,
+	/// Frame pointer at the time of the trap
+	pub fp: usize,
+	/// Stack pointer at the time of the trap
+	pub sp: usize,
+	/// Address of an invalid memory access
+	pub faulting_addr: usize,
+}
+
+/// Handler for synchronous exceptions, which runs in the context of the
+/// interrupted task. If the handler returns, the trap is not handled and
+/// the task is aborted.
+pub type TrapHandler = unsafe extern "C" fn(info: &TrapInfo);
+
 /// The file offset is set to offset bytes.
 pub const SEEK_SET: i32 = 0;
 /// The file offset is set to its current location plus offset bytes.
@@ -419,6 +449,13 @@ extern "C" {
 	/// Returns 0 on success and an error code on failure.
 	#[link_name = "sys_mprotect"]
 	pub fn mprotect(ptr: *mut u8, size: usize, prot_flags: u32) -> i32;
+
+	/// Registers a process-wide handler for synchronous exceptions.
+	/// `None` restores the default behavior.
+	///
+	/// Returns 0 on success and an error code on failure.
+	#[link_name = "sys_set_trap_handler"]
+	pub fn set_trap_handler(handler: Option<TrapHandler>) -> i32;
 
 	/// If the value at address matches the expected value, park the current thread until it is either
 	/// woken up with [`futex_wake`] (returns 0) or an optional timeout elapses (returns -ETIMEDOUT).
