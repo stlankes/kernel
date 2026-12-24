@@ -1,4 +1,5 @@
 use std::cell::UnsafeCell;
+use std::sync::OnceLock;
 
 use bitflags::bitflags;
 use log::error;
@@ -17,11 +18,6 @@ bitflags! {
 		/// Indicates that the memory region should be executable.
 		const Exec = 1 << 2;
 	}
-}
-
-unsafe extern "C" {
-	fn setjmp(buf: *const u8) -> i32;
-	fn longjmp(jmp_buf: *const u8, val: i32) -> !;
 }
 
 /// Handler function for traps in Wasmtime passed to `wasmtime_init_traps`.
@@ -46,8 +42,8 @@ unsafe extern "C" {
 /// meaning of a trap that's not handled by Wasmtime depends on the context in
 /// which the trap was generated.
 ///
-/// When this function does not return it's because `wasmtime_longjmp` is
-/// used to handle a Wasm-based trap.
+/// When this function does not return it's because Wasmtime resumed the
+/// execution at the entry of the Wasm code to handle a Wasm-based trap.
 #[allow(non_camel_case_types)]
 pub type wasmtime_trap_handler_t =
 	extern "C" fn(ip: usize, fp: usize, has_faulting_addr: bool, faulting_addr: usize);
@@ -91,69 +87,20 @@ pub extern "C" fn wasmtime_tls_set(slot: usize, ptr: *mut u8) {
 ///
 /// Returns 0 on success and an error code on failure.
 #[unsafe(no_mangle)]
-pub extern "C" fn wasmtime_init_traps(_handler: wasmtime_trap_handler_t) -> i32 {
-	0
+pub extern "C" fn wasmtime_init_traps(handler: wasmtime_trap_handler_t) -> i32 {
+	let _ = TRAP_HANDLER.set(handler);
+	let ret = unsafe { hermit_abi::set_trap_handler(Some(handle_trap)) };
+	if ret != 0 {
+		error!("Unable to register the trap handler");
+	}
+	ret
 }
 
-/// Used to setup a frame on the stack to longjmp back to in the future.
-///
-/// This function is used for handling traps in WebAssembly and is paried
-/// with `wasmtime_longjmp`.
-///
-/// * `jmp_buf` - this argument is filled in with a pointer which if used
-///   will be passed to `wasmtime_longjmp` later on by the runtime.
-/// * `callback` - this callback should be invoked after `jmp_buf` is
-///   configured.
-/// * `payload` and `callee` - the two arguments to pass to `callback`.
-///
-/// Returns 0 if `wasmtime_longjmp` was used to return to this function.
-/// Returns 1 if `wasmtime_longjmp` was not called and `callback` returned.
-#[unsafe(no_mangle)]
-pub extern "C" fn wasmtime_setjmp(
-	jmp_buf: *mut *const u8,
-	callback: extern "C" fn(*mut u8, *mut u8),
-	payload: *mut u8,
-	callee: *mut u8,
-) -> i32 {
-	cfg_if::cfg_if! {
-		if #[cfg(target_arch = "aarch64")] {
-			const BUF_SIZE: usize = 176;
-		} else if #[cfg(target_arch = "x86_64")] {
-			const BUF_SIZE: usize = 64;
-		} else if #[cfg(target_arch = "riscv64")] {
-			const BUF_SIZE: usize = 208;
-		}
-	}
+static TRAP_HANDLER: OnceLock<wasmtime_trap_handler_t> = OnceLock::new();
 
-	let buf: [u8; BUF_SIZE] = [0; BUF_SIZE];
-
-	unsafe {
-		if setjmp(buf.as_ptr()) != 0 {
-			return 0;
-		}
-
-		*jmp_buf = buf.as_ptr();
-	}
-
-	callback(payload, callee);
-
-	1
-}
-
-/// Paired with `wasmtime_setjmp` this is used to jump back to the `setjmp`
-/// point.
-///
-/// The argument here was originally passed to `wasmtime_setjmp` through its
-/// out-param.
-///
-/// This function cannot return.
-///
-/// This function may be invoked from the `wasmtime_trap_handler_t`
-/// configured by `wasmtime_init_traps`.
-#[unsafe(no_mangle)]
-pub extern "C" fn wasmtime_longjmp(jmp_buf: *const u8) -> ! {
-	unsafe {
-		longjmp(jmp_buf, 1);
+unsafe extern "C" fn handle_trap(info: &hermit_abi::TrapInfo) {
+	if let Some(handler) = TRAP_HANDLER.get() {
+		handler(info.pc, info.fp, info.has_faulting_addr, info.faulting_addr);
 	}
 }
 
