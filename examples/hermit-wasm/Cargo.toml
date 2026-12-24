@@ -2,7 +2,7 @@
 name = "hermit-wasm"
 version = "0.2.0"
 edition = "2024"
-repository = "https://github.com/hermit-os/hermit-rs/tree/main/examples/hermit-wasm"
+repository = "https://github.com/hermit-os/kernel/tree/main/examples/hermit-wasm"
 description = "Running WASM modules inside a lightweight virtual machine"
 readme = "README.md"
 license = "MIT/Apache-2.0"
