@@ -13,7 +13,7 @@ mod cli;
 mod clocks;
 mod filesystem;
 mod io;
-mod random;
+pub(crate) mod random;
 mod sockets;
 
 /// Error used to terminate a component with an exit code.

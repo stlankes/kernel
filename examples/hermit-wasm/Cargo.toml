@@ -13,8 +13,10 @@ categories = ["os", "wasm"]
 name = "hermit_wasm"
 
 [features]
-default = []
+default = ["tcp", "udp", "dns", "preview1-adapter"]
 dns = ["hermit/dns"]
+# Run Preview 1 modules with the official adapter on top of Preview 2
+preview1-adapter = ["dep:wasi-preview1-component-adapter-provider", "dep:wit-component"]
 tcp = ["hermit/tcp"]
 udp = ["hermit/udp"]
 
@@ -27,8 +29,10 @@ log = { version = "0.4" } #, features = ["kv_unstable"]}
 libc = "0.2"
 env_logger = { version = "0.11", default-features = false }
 wasip1 = "1.0.0"
-wasmtime = { version = "50", default-features = false, features = ["std", "runtime", "cranelift", "parallel-compilation", "custom-virtual-memory", "gc", "gc-drc", 'gc-null', "component-model"] } #"pooling-allocator", "incremental-cache"] }
+wasmtime = { version = "50", default-features = false, features = ["std", "runtime", "cranelift", "parallel-compilation", "custom-virtual-memory", "gc", "gc-copying", "gc-drc", 'gc-null', "component-model"] } #"pooling-allocator", "incremental-cache"] }
+wasi-preview1-component-adapter-provider = { version = "=50.0.3", optional = true }
 wasmtime-wasi-io = { version = "50", default-features = false, features = ["std"] }
+wit-component = { version = "0.261", default-features = false, optional = true }
 zerocopy = { version = "0.8", default-features = false, features = ["alloc", "derive", "simd-nightly"] }
 
 [target.'cfg(target_os = "hermit")'.dependencies]

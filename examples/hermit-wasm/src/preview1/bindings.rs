@@ -2,12 +2,13 @@
 
 // This file provide the interface of WASI preview1 to HermitOS
 //
-// NOTE: The current version assumes that / is the current
-// working directory of the WASI application.
+// NOTE: The directory of the module is preopened as `.` (fd 3),
+// `/tmp` as `tmp` (fd 4).
 
 use std::cmp::Ordering;
 use std::ffi::{OsString, c_char};
 use std::mem::MaybeUninit;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{io, thread};
@@ -34,7 +35,7 @@ pub(crate) enum Descriptor {
 	Stdin,
 	Stdout,
 	Stderr,
-	Directory(String),
+	Directory { name: String, host_path: PathBuf },
 	File(FileStream),
 }
 
@@ -109,7 +110,57 @@ fn cvt(err: i32) -> i32 {
 		libc::EINVAL => ERRNO_INVAL.raw() as i32,
 		libc::EFAULT => ERRNO_FAULT.raw() as i32,
 		libc::ENOMEM => ERRNO_NOMEM.raw() as i32,
+		libc::ENOENT => ERRNO_NOENT.raw() as i32,
+		libc::EACCES => ERRNO_ACCES.raw() as i32,
+		libc::EEXIST => ERRNO_EXIST.raw() as i32,
+		libc::EBADF => ERRNO_BADF.raw() as i32,
+		libc::ENOTDIR => ERRNO_NOTDIR.raw() as i32,
+		libc::EISDIR => ERRNO_ISDIR.raw() as i32,
+		libc::EIO => ERRNO_IO.raw() as i32,
 		_ => ERRNO_NOSYS.raw() as i32,
+	}
+}
+
+fn file_stat(metadata: &std::fs::Metadata) -> FileStat {
+	let nanos = |time: io::Result<SystemTime>| {
+		time.ok()
+			.and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+			.map_or(0, |duration| {
+				duration.as_nanos().try_into().unwrap_or(u64::MAX)
+			})
+	};
+
+	FileStat {
+		filetype: if metadata.is_dir() {
+			DIRECTORY
+		} else if metadata.is_file() {
+			REGULAR_FILE
+		} else {
+			UNKNOWN
+		},
+		nlink: 1,
+		size: metadata.len(),
+		atim: nanos(metadata.accessed()),
+		mtim: nanos(metadata.modified()),
+		ctim: nanos(metadata.created()),
+		..Default::default()
+	}
+}
+
+/// Resolves `path` relative to the directory `fd`.
+fn resolve_path(fd: i32, path: &[u8]) -> Result<String, i32> {
+	let path = std::str::from_utf8(path).map_err(|_| ERRNO_ILSEQ.raw() as i32)?;
+	let guard = FD.lock().unwrap();
+	match usize::try_from(fd).ok().and_then(|fd| guard.get(fd)) {
+		Some(Descriptor::Directory { host_path, .. }) => {
+			Ok(host_path.join(path).into_os_string().into_string().unwrap())
+		}
+		Some(Descriptor::File(dir)) => Ok(Path::new(&dir.path)
+			.join(path)
+			.into_os_string()
+			.into_string()
+			.unwrap()),
+		_ => Err(ERRNO_BADF.raw() as i32),
 	}
 }
 
@@ -124,7 +175,28 @@ pub(crate) fn init<T: 'static>(
 		guard.push(Descriptor::Stdin);
 		guard.push(Descriptor::Stdout);
 		guard.push(Descriptor::Stderr);
-		guard.push(Descriptor::Directory(String::from("tmp")));
+		if let Some(preopens) = crate::PREOPENS.get() {
+			for (host_path, name) in preopens {
+				guard.push(Descriptor::Directory {
+					name: name.clone(),
+					host_path: host_path.clone(),
+				});
+			}
+		} else {
+			let module_dir = module_and_args
+				.first()
+				.and_then(|module| Path::new(module).parent())
+				.filter(|dir| !dir.as_os_str().is_empty())
+				.unwrap_or(Path::new("."));
+			guard.push(Descriptor::Directory {
+				name: String::from("."),
+				host_path: module_dir.to_path_buf(),
+			});
+			guard.push(Descriptor::Directory {
+				name: String::from("tmp"),
+				host_path: PathBuf::from("/tmp"),
+			});
+		}
 	}
 
 	// In case WASI, it is required to emulate
@@ -291,14 +363,14 @@ pub(crate) fn init<T: 'static>(
 			"wasi_snapshot_preview1",
 			"path_open",
 			|mut caller: Caller<'_, _>,
-			 _fd: i32,
+			 dirfd: i32,
 			 _dirflags: i32,
 			 path_ptr: i32,
 			 path_len: i32,
 			 oflags: i32,
-			 _fs_rights_base: Rights,
+			 fs_rights_base: Rights,
 			 _fs_rights_inheriting: Rights,
-			 _fdflags: i32,
+			 fdflags: i32,
 			 fd_ptr: i32| {
 				let oflags = Oflags::from_bits(oflags).unwrap();
 				if let Some(Extern::Memory(mem)) = caller.get_export("memory") {
@@ -309,7 +381,10 @@ pub(crate) fn init<T: 'static>(
 						path_ptr.try_into().unwrap(),
 						path.as_mut_bytes(),
 					);
-					let path = "/".to_owned() + std::str::from_utf8(&path).unwrap();
+					let path = match resolve_path(dirfd, &path) {
+						Ok(path) => path,
+						Err(errno) => return errno,
+					};
 
 					let mut flags: i32 = 0;
 					if oflags.contains(Oflags::OFLAGS_CREAT) {
@@ -318,13 +393,28 @@ pub(crate) fn init<T: 'static>(
 					if oflags.contains(Oflags::OFLAGS_TRUNC) {
 						flags |= libc::O_TRUNC;
 					}
-					flags |= libc::O_RDWR;
+					if oflags.contains(Oflags::OFLAGS_EXCL) {
+						flags |= libc::O_EXCL;
+					}
+					if oflags.contains(Oflags::OFLAGS_DIRECTORY) {
+						flags |= libc::O_DIRECTORY;
+					}
+					if fdflags as u16 & FDFLAGS_APPEND != 0 {
+						flags |= libc::O_APPEND;
+					}
+					if oflags.intersects(Oflags::OFLAGS_CREAT | Oflags::OFLAGS_TRUNC)
+						|| fs_rights_base & RIGHTS_FD_WRITE != 0
+					{
+						flags |= libc::O_RDWR;
+					} else {
+						flags |= libc::O_RDONLY;
+					}
 
 					let mut c_path = vec![0u8; path.len() + 1];
 					c_path[..path.len()].copy_from_slice(path.as_bytes());
 					{
 						let raw_fd =
-							unsafe { libc::open(c_path.as_ptr() as *const c_char, flags, 0) };
+							unsafe { libc::open(c_path.as_ptr() as *const c_char, flags, 0o644) };
 						if raw_fd < 0 {
 							return cvt(io::Error::last_os_error().raw_os_error().unwrap());
 						}
@@ -361,8 +451,46 @@ pub(crate) fn init<T: 'static>(
 	linker
 		.func_wrap(
 			"wasi_snapshot_preview1",
+			"path_filestat_get",
+			|mut caller: Caller<'_, _>,
+			 dirfd: i32,
+			 _flags: i32,
+			 path_ptr: i32,
+			 path_len: i32,
+			 filestat_ptr: i32| {
+				let Some(Extern::Memory(mem)) = caller.get_export("memory") else {
+					return ERRNO_INVAL.raw() as i32;
+				};
+				let mut path = vec![0u8; path_len.try_into().unwrap()];
+				if mem
+					.read(caller.as_context(), path_ptr.try_into().unwrap(), &mut path)
+					.is_err()
+				{
+					return ERRNO_FAULT.raw() as i32;
+				}
+				let path = match resolve_path(dirfd, &path) {
+					Ok(path) => path,
+					Err(errno) => return errno,
+				};
+				let filestat = match std::fs::metadata(path) {
+					Ok(metadata) => file_stat(&metadata),
+					Err(err) => return cvt(err.raw_os_error().unwrap_or(libc::EIO)),
+				};
+				let _ = mem.write(
+					caller.as_context_mut(),
+					filestat_ptr.try_into().unwrap(),
+					filestat.as_bytes(),
+				);
+
+				ERRNO_SUCCESS.raw() as i32
+			},
+		)
+		.unwrap();
+	linker
+		.func_wrap(
+			"wasi_snapshot_preview1",
 			"path_unlink_file",
-			|mut caller: Caller<'_, _>, _fd: i32, path_ptr: i32, path_len: i32| {
+			|mut caller: Caller<'_, _>, dirfd: i32, path_ptr: i32, path_len: i32| {
 				if let Some(Extern::Memory(mem)) = caller.get_export("memory") {
 					let mut path = vec![0u8; path_len.try_into().unwrap()];
 
@@ -372,11 +500,18 @@ pub(crate) fn init<T: 'static>(
 						path.as_mut_bytes(),
 					);
 
-					let path = "/".to_owned() + std::str::from_utf8(&path).unwrap();
-					std::fs::remove_file(path).unwrap();
+					let path = match resolve_path(dirfd, &path) {
+						Ok(path) => path,
+						Err(errno) => return errno,
+					};
+					if let Err(err) = std::fs::remove_file(path) {
+						return cvt(err.raw_os_error().unwrap_or(libc::EIO));
+					}
+
+					return ERRNO_SUCCESS.raw() as i32;
 				}
 
-				ERRNO_SUCCESS.raw() as i32
+				ERRNO_INVAL.raw() as i32
 			},
 		)
 		.unwrap();
@@ -388,26 +523,17 @@ pub(crate) fn init<T: 'static>(
 				let guard = FD.lock().unwrap();
 				if fd < guard.len().try_into().unwrap()
 					&& let Some(Extern::Memory(mem)) = caller.get_export("memory")
-					&& let Descriptor::Directory(name) = &guard[fd as usize]
+					&& let Descriptor::Directory { name, .. } = &guard[fd as usize]
 				{
-					let stat = Prestat {
-						tag: PREOPENTYPE_DIR.raw(),
-						u: PrestatU {
-							dir: PrestatDir {
-								pr_name_len: name.len(),
-							},
-						},
-					};
+					// layout of `prestat` in wasm32: tag (u8), padding, pr_name_len (u32)
+					let mut stat = [0u8; 8];
+					stat[0] = PREOPENTYPE_DIR.raw();
+					stat[4..].copy_from_slice(&u32::try_from(name.len()).unwrap().to_le_bytes());
 
 					let _ = mem.write(
 						caller.as_context_mut(),
 						prestat_ptr.try_into().unwrap(),
-						unsafe {
-							std::slice::from_raw_parts(
-								(&stat as *const _) as *const u8,
-								size_of::<Prestat>(),
-							)
-						},
+						&stat,
 					);
 
 					return ERRNO_SUCCESS.raw() as i32;
@@ -451,12 +577,9 @@ pub(crate) fn init<T: 'static>(
 			|mut caller: Caller<'_, _>, fd: i32, path_ptr: i32, path_len: i32| {
 				let guard = FD.lock().unwrap();
 				if fd < guard.len().try_into().unwrap()
-					&& let Descriptor::Directory(path) = &guard[fd as usize]
+					&& let Descriptor::Directory { name: path, .. } = &guard[fd as usize]
 				{
-					if let Some(Extern::Memory(mem)) = caller.get_export(
-						"memory
-",
-					) {
+					if let Some(Extern::Memory(mem)) = caller.get_export("memory") {
 						if path_len < path.len().try_into().unwrap() {
 							return ERRNO_INVAL.raw() as i32;
 						}
@@ -506,7 +629,7 @@ pub(crate) fn init<T: 'static>(
 							filetype: REGULAR_FILE,
 							..Default::default()
 						},
-						Descriptor::Directory(_) => FdStat {
+						Descriptor::Directory { .. } => FdStat {
 							filetype: DIRECTORY,
 							..Default::default()
 						},
@@ -550,35 +673,9 @@ pub(crate) fn init<T: 'static>(
 				}
 
 				if let Descriptor::File(file) = &guard[fd as usize] {
-					let metadata = std::fs::metadata(file.path.clone()).unwrap();
-					let filestat = FileStat {
-						filetype: REGULAR_FILE,
-						size: metadata.len(),
-						mtim: metadata
-							.modified()
-							.unwrap()
-							.duration_since(UNIX_EPOCH)
-							.unwrap()
-							.as_nanos()
-							.try_into()
-							.unwrap(),
-						atim: metadata
-							.accessed()
-							.unwrap()
-							.duration_since(UNIX_EPOCH)
-							.unwrap()
-							.as_nanos()
-							.try_into()
-							.unwrap(),
-						ctim: metadata
-							.created()
-							.unwrap()
-							.duration_since(UNIX_EPOCH)
-							.unwrap()
-							.as_nanos()
-							.try_into()
-							.unwrap(),
-						..Default::default()
+					let filestat = match std::fs::metadata(&file.path) {
+						Ok(metadata) => file_stat(&metadata),
+						Err(err) => return cvt(err.raw_os_error().unwrap_or(libc::EIO)),
 					};
 
 					if let Some(Extern::Memory(mem)) = caller.get_export("memory") {
@@ -904,9 +1001,35 @@ pub(crate) fn init<T: 'static>(
 		)
 		.unwrap();
 	linker
-		.func_wrap("wasi_snapshot_preview1", "proc_exit", |_: i32| {
-			error!("Panic in WASM module")
+		.func_wrap("wasi_snapshot_preview1", "proc_exit", |code: i32| -> () {
+			if code != 0 {
+				error!("WASM module exited with code {code}");
+			}
+			std::process::exit(code);
 		})
+		.unwrap();
+	linker
+		.func_wrap(
+			"wasi_snapshot_preview1",
+			"random_get",
+			|mut caller: Caller<'_, _>, buf_ptr: i32, buf_len: i32| {
+				let Some(Extern::Memory(mem)) = caller.get_export("memory") else {
+					return ERRNO_INVAL.raw() as i32;
+				};
+				let mut buf = vec![0u8; buf_len as u32 as usize];
+				if crate::preview2::random::fill(&mut buf).is_err() {
+					return ERRNO_IO.raw() as i32;
+				}
+				if mem
+					.write(caller.as_context_mut(), buf_ptr as u32 as usize, &buf)
+					.is_err()
+				{
+					return ERRNO_FAULT.raw() as i32;
+				}
+
+				ERRNO_SUCCESS.raw() as i32
+			},
+		)
 		.unwrap();
 
 	Ok(())

@@ -15,11 +15,11 @@ pub fn run(
 	#[allow(unused_mut)]
 	let mut linker = Linker::new(engine);
 
+	if module
+		.imports()
+		.any(|i| i.module() == "wasi_snapshot_preview1")
 	{
-		let mut imports = module.imports();
-		if imports.any(|i| i.module() == "wasi_snapshot_preview1") {
-			bindings::init(&mut linker, module_and_args)?;
-		}
+		bindings::init(&mut linker, module_and_args)?;
 	}
 
 	// All wasm objects operate within the context of a "store". Each
@@ -40,14 +40,8 @@ pub fn run(
 	// out, if there are any.
 	let mut results = vec![Val::null_func_ref(); ty.results().len()];
 	let values = Vec::new();
-	let invoke_res: std::prelude::v1::Result<(), Error> = func
-		.call(&mut store, &values, &mut results)
-		.with_context(|| "failed to invoke command default".to_string());
+	func.call(&mut store, &values, &mut results)
+		.context("failed to invoke _start")?;
 
-	debug!("Return value of entry point: {invoke_res:?}");
-
-	match invoke_res {
-		Ok(_) => Ok(0),
-		Err(_) => Ok(1),
-	}
+	Ok(0)
 }

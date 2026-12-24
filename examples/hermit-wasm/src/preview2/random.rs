@@ -1,7 +1,7 @@
 use crate::preview2::WasiCtx;
 use crate::preview2::bindings::random::{insecure, insecure_seed, random};
 
-fn fill(buf: &mut [u8]) -> wasmtime::Result<()> {
+pub(crate) fn fill(buf: &mut [u8]) -> wasmtime::Result<()> {
 	cfg_if::cfg_if! {
 		if #[cfg(target_os = "hermit")] {
 			let mut filled = 0;
