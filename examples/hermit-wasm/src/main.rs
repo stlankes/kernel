@@ -231,6 +231,9 @@ pub fn main() -> Result<()> {
 
 	let mut config = wasmtime::Config::new();
 	config.collector(CONFIG.collector.into());
+	// Hermit provides a stack of 512 KiB, which is also used by the host functions.
+	#[cfg(target_os = "hermit")]
+	config.max_wasm_stack(256 << 10);
 	// Handle traps with Unix signals on macOS as on Linux instead of Mach ports.
 	// On other systems, the option has no effect.
 	config.macos_use_mach_ports(false);
